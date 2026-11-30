@@ -1,7 +1,8 @@
 {
-  "version": 1,
+  "exclude": [
+    "/robot.gif"
+  ],
   "include": [
-    "/",
     "/webhook",
     "/verify",
     "/registerWebhook",
@@ -9,5 +10,5 @@
     "/checkTables",
     "/setupBotProfile"
   ],
-  "exclude": ["/robot.gif"]
+  "version": 1
 }

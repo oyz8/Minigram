@@ -9,6 +9,13 @@ const processedMessages  = new Set();
 const processedCallbacks = new Set();
 const topicCreationLocks = new Map();
 const settingsCache = new Map([['verification_enabled', null]]);
+const settingsCacheAt = new Map();
+const SETTINGS_TTL_MS = 60 * 1000;
+const SCHEMA_VERSION = '1';
+const topicToChatCache = new Map(); // topic_id(string) -> chat_id, O(1) reverse lookup
+const rateMem = new Map(); // chat_id -> {count, windowStart, startCount, startWindowStart}
+let hmacKeyPromise = null;
+let hmacKeySecret = null;
 
 const MAX_PROCESSED_SET_SIZE = 10000;
 const MAX_TEXT_LENGTH = 4000;
@@ -89,14 +96,22 @@ function timingSafeEqual(a, b) {
   return out === 0;
 }
 
+async function getHmacKey(secret) {
+  if (hmacKeySecret !== secret || !hmacKeyPromise) {
+    hmacKeySecret = secret;
+    hmacKeyPromise = crypto.subtle.importKey(
+      'raw',
+      new TextEncoder().encode(secret),
+      { name: 'HMAC', hash: 'SHA-256' },
+      false,
+      ['sign']
+    );
+  }
+  return hmacKeyPromise;
+}
+
 async function hmacHex(secret, data) {
-  const key = await crypto.subtle.importKey(
-    'raw',
-    new TextEncoder().encode(secret),
-    { name: 'HMAC', hash: 'SHA-256' },
-    false,
-    ['sign']
-  );
+  const key = await getHmacKey(secret);
   const sig = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(data));
   return Array.from(new Uint8Array(sig), b => b.toString(16).padStart(2, '0')).join('');
 }
@@ -174,7 +189,22 @@ function renderVerifyPage(token, env) {
 <title>身份验证</title>
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg viewBox='0 0 24 24' xmlns='http://www.w3.org/2000/svg'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='24' y2='24' gradientUnits='userSpaceOnUse'%3E%3Cstop offset='0%25' stop-color='%2314b8a6'/%3E%3Cstop offset='100%25' stop-color='%230891b2'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='24' height='24' rx='6' ry='6' fill='url(%23g)'/%3E%3Cpath d='M6 8h12v7H10l-4 4z' fill='none' stroke='%23fff' stroke-width='2' stroke-linejoin='round'/%3E%3C/svg%3E" />
 <script>(function(){try{var d=window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches;document.documentElement.setAttribute('data-theme',d?'dark':'light');}catch(e){}})();</script>
-<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<link rel="preconnect" href="https://challenges.cloudflare.com" crossorigin/>
+<link rel="preconnect" href="https://telegram.org" crossorigin/>
+<link rel="dns-prefetch" href="https://challenges.cloudflare.com"/>
+<script>
+window.__TS_SITEKEY__="${siteKey}";
+window.__TS_WIDGET__=null;
+function onTurnstileSuccess(t){if(window.__tsSuccess)window.__tsSuccess(t);}
+function onTurnstileError(){if(window.__tsError)window.__tsError();}
+function onTurnstileExpired(){if(window.__tsExpired)window.__tsExpired();}
+var __ZOOM_OK=(function(){try{return CSS.supports('zoom','0.5')}catch(e){return false}})();
+function __fitTS(){try{var o=document.querySelector('.cf-overlay');var w=document.getElementById('cf-widget');if(!o||!w)return;var s=Math.min(o.clientWidth/300,o.clientHeight/65);if(s<=0)return;if(__ZOOM_OK){w.style.zoom=s;w.style.transform='';}else{w.style.transform='scale('+s+')';}}catch(e){}}
+window.__fitTS=__fitTS;
+function onTurnstileLoad(){try{window.__TS_WIDGET__=turnstile.render('#cf-widget',{sitekey:window.__TS_SITEKEY__,action:'verify',theme:'auto',size:'flexible',callback:onTurnstileSuccess,'error-callback':onTurnstileError,'expired-callback':onTurnstileExpired,'timeout-callback':onTurnstileError});__fitTS();setTimeout(__fitTS,150);setTimeout(__fitTS,600);}catch(e){}}
+</script>
+<script src="https://challenges.cloudflare.com/turnstile/v0/api.js?onload=onTurnstileLoad&render=explicit" async defer></script>
+<script src="https://telegram.org/js/telegram-web-app.js" defer></script>
 <style>
 *{box-sizing:border-box;margin:0;padding:0}
 :root{
@@ -213,7 +243,7 @@ body{
   font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica Neue",sans-serif;
   color:var(--text);
   display:flex;flex-direction:column;align-items:center;justify-content:center;
-  gap:14px;padding:22px 16px 30px;
+  gap:12px;padding:12px 8px 16px;
   position:relative;
   overflow-x:hidden;
   -webkit-font-smoothing:antialiased;
@@ -232,58 +262,46 @@ body::before{
   transition:background-color .3s;
   pointer-events:none;
 }
-.orb{
-  position:fixed;border-radius:50%;pointer-events:none;
-  filter:blur(46px);opacity:.55;z-index:-1;
-}
-.orb-a{
-  width:220px;height:220px;top:-70px;left:-60px;
-  background:radial-gradient(circle,rgba(20,184,166,.55),transparent 70%);
-  animation:float 11s ease-in-out infinite;
-}
-.orb-b{
-  width:260px;height:260px;bottom:-100px;right:-80px;
-  background:radial-gradient(circle,rgba(8,145,178,.45),transparent 70%);
-  animation:float 13s ease-in-out infinite reverse;
-}
 .card{
   position:relative;z-index:1;
-  width:100%;max-width:340px;
-  padding:20px 20px 18px;
+  width:100%;max-width:600px;
+  padding:10px 10px 12px;
   border-radius:22px;
   background:var(--panel);
   border:1px solid var(--panel-border);
   box-shadow:var(--shadow);
-  display:flex;flex-direction:column;align-items:center;gap:12px;
+  display:flex;flex-direction:column;align-items:center;gap:10px;
   animation:cardIn .5s cubic-bezier(.22,.8,.32,1) both;
 }
 .avatar-wrap{
   position:relative;
   width:100%;
-  max-width:260px;
-  aspect-ratio:5 / 4;
+  max-width:min(100%,calc((100vh - 200px) * 1.228));
+  max-width:min(100%,calc((100dvh - 200px) * 1.228));
   flex:none;
+  aspect-ratio:1228 / 1000;
   border-radius:16px;
   overflow:hidden;
   background:var(--avatar-bg);
 }
 .avatar{
+  position:absolute;inset:0;
   width:100%;height:100%;
-  object-fit:contain;
+  object-fit:cover;
   object-position:center;
   display:block;
 }
-.title{
-  font-size:1.22rem;font-weight:800;
-  letter-spacing:-.02em;line-height:1.25;text-align:center;
-}
-.desc{
-  font-size:.78rem;color:var(--muted);line-height:1.5;
-  text-align:center;margin-top:-6px;
-}
-.cf-wrap{
+.cf-overlay{
+  position:absolute;top:14%;right:1%;width:60%;
+  aspect-ratio:300 / 65;z-index:2;
   display:flex;align-items:center;justify-content:center;
-  min-height:65px;width:100%;
+  background:#fff;border-radius:10px;
+  box-shadow:0 2px 10px rgba(15,23,42,.10),0 0 0 1px rgba(15,23,42,.06);
+  overflow:hidden;
+}
+#cf-widget{
+  width:300px;height:65px;flex:none;
+  transform-origin:center center;
 }
 .cf-turnstile{border-radius:12px!important}
 #status{
@@ -333,8 +351,6 @@ body::before{
   from{opacity:0;transform:translateY(14px) scale(.98)}
   to{opacity:1;transform:none}
 }
-@keyframes float{
-  0%,100%{transform:translate(0,0)}
   50%{transform:translate(12px,-16px)}
 }
 .footer-tip{
@@ -346,51 +362,35 @@ body::before{
   content:'';width:22px;height:1px;background:currentColor;opacity:.35;
 }
 @media (prefers-reduced-motion:reduce){
-  .orb,.card,.icon-success{animation:none!important}
+  .card,.icon-success{animation:none!important}
 }
 @media (max-height:600px){
-  .avatar-wrap{max-width:220px;aspect-ratio:16 / 10}
-  .card{padding:16px 18px 14px;gap:10px}
-  .title{font-size:1.1rem}
+  .card{padding:10px 10px 12px;gap:8px}
 }
 </style>
 </head>
 <body>
-<div class="orb orb-a"></div>
-<div class="orb orb-b"></div>
 
 <main class="card">
   <div class="avatar-wrap">
-    <img src="/robot.gif" alt="Bot Avatar" class="avatar"/>
+    <img src="/robot.gif?v=23" width="1228" height="1000" decoding="async" fetchpriority="low" alt="Bot Avatar" class="avatar" onerror="this.style.display='none'"/>
+    <div class="cf-overlay">
+      <div id="cf-widget" class="cf-turnstile"></div>
+    </div>
   </div>
-  <h1 class="title">身份验证</h1>
-  <p class="desc">完成人机验证后即可开始对话</p>
-
   <input type="hidden" id="token" value="${eToken}">
-
-  <div class="cf-wrap">
-    <div class="cf-turnstile"
-         data-sitekey="${siteKey}"
-         data-action="verify"
-         data-theme="auto"
-         data-callback="onTurnstileSuccess"
-         data-error-callback="onTurnstileError"
-         data-expired-callback="onTurnstileExpired"
-         data-timeout-callback="onTurnstileError"></div>
-  </div>
 
   <div id="status" data-clickable="0">
     <svg class="spinner" viewBox="0 0 24 24" aria-hidden="true">
       <circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2.5" opacity="0.22"/>
       <path d="M12 3a9 9 0 0 1 9 9" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"/>
     </svg>
-    <span id="statusText">请完成上方人机验证…</span>
+    <span id="statusText">请完成右上角人机验证…</span>
   </div>
 </main>
 
 <div class="footer-tip">Powered by Cloudflare Turnstile</div>
 
-<script src="https://challenges.cloudflare.com/turnstile/v0/api.js" defer></script>
 <script>
 var SPINNER_SVG =
   '<svg class="spinner" viewBox="0 0 24 24" aria-hidden="true">' +
@@ -418,9 +418,15 @@ var ICON_CHECK =
   '</svg>';
 
 let isDone = false;
-if (window.Telegram && window.Telegram.WebApp) {
-  try { window.Telegram.WebApp.ready(); window.Telegram.WebApp.expand(); } catch(e){}
+function initTelegram() {
+  if (window.Telegram && window.Telegram.WebApp) {
+    try { window.Telegram.WebApp.ready(); window.Telegram.WebApp.expand(); } catch(e){}
+  }
 }
+initTelegram();
+window.addEventListener('load', initTelegram);
+window.addEventListener('resize', function(){ if (window.__fitTS) window.__fitTS(); });
+window.addEventListener('load', function(){ if (window.__fitTS) window.__fitTS(); });
 function setStatus(msg, type, clickable) {
   const el = document.getElementById('status');
   const txt = document.getElementById('statusText');
@@ -431,14 +437,24 @@ function setStatus(msg, type, clickable) {
 }
 function onStatusClick() {
   const el = document.getElementById('status');
-  if (el.dataset.clickable === '1') location.reload();
+  if (el.dataset.clickable !== '1') return;
+  try {
+    if (window.turnstile && window.__TS_WIDGET__ !== null) {
+      turnstile.reset(window.__TS_WIDGET__);
+      setStatus('请完成右上角人机验证…', '', false);
+      const s2 = document.getElementById('status');
+      if (!s2.querySelector('.spinner')) s2.insertAdjacentHTML('afterbegin', SPINNER_SVG);
+      return;
+    }
+  } catch(e) {}
+  location.reload();
 }
 setTimeout(function () {
   if (!isDone) {
     const el = document.getElementById('status');
     if (el.dataset.clickable !== '1') setStatus(ICON_CLOCK + '卡住了？点这里刷新重试', 'error', true);
   }
-}, 25000);
+}, 12000);
 function onTurnstileError() {
   if (!isDone) setStatus(ICON_X + '验证加载失败，点这里刷新重试', 'error', true);
 }
@@ -460,8 +476,10 @@ function onTurnstileSuccess(turnstileToken) {
   const fd = new FormData();
   fd.append('cf-turnstile-response', turnstileToken);
   fd.append('token', decodeURIComponent(document.getElementById('token').value));
-  fetch(window.location.href, { method: 'POST', body: fd })
-    .then(r => r.json())
+  const ctrl = new AbortController();
+  const to = setTimeout(() => ctrl.abort(), 10000);
+  fetch(window.location.href, { method: 'POST', body: fd, signal: ctrl.signal })
+    .then(r => { clearTimeout(to); return r.json(); })
     .then(data => {
       if (!data.ok) {
         setStatus(ICON_X + (data.error || '验证失败') + '，点这里刷新重试', 'error', true);
@@ -475,9 +493,12 @@ function onTurnstileSuccess(turnstileToken) {
         }
       }, 120);
     })
-    .catch(() => setStatus(ICON_X + '网络错误，点这里刷新重试', 'error', true));
+    .catch(() => { clearTimeout(to); setStatus(ICON_X + '网络错误，点这里刷新重试', 'error', true); });
 }
 document.getElementById('status').addEventListener('click', onStatusClick);
+window.__tsSuccess = onTurnstileSuccess;
+window.__tsError = onTurnstileError;
+window.__tsExpired = onTurnstileExpired;
 </script>
 </body></html>`;
 }
@@ -494,6 +515,15 @@ export async function onRequest(context) {
       'Minigram · 静态首页缺失（public/index.html 未找到）',
       { status: 200, headers: { 'Content-Type': 'text/plain; charset=utf-8' } }
     );
+  }
+
+  // Fast path: verification page only needs token + sitekey. Don't block
+  // first paint on DB schema repair or background bot setup.
+  if (url.pathname === '/verify' && request.method === 'GET') {
+    if (!env.SHARED_SECRET || !env.CAPTCHA_SITE_KEY) {
+      return new Response('Verification service not configured', { status: 500 });
+    }
+    return await handleVerifyGet(request, env);
   }
 
   const missing = REQUIRED_ENV.filter(k => !env[k]);
@@ -514,7 +544,7 @@ export async function onRequest(context) {
   if (!initPromise) {
     initPromise = (async () => {
       try {
-        await checkAndRepairTables(env.D1);
+        await ensureSchema(env.D1);
       } catch (e) {
         initPromise = null;
         throw e;
@@ -597,7 +627,7 @@ export async function onRequest(context) {
     const token = u.searchParams.get('token');
     if (!token) return htmlErr('Token is null');
 
-    if (!SHARED_SECRET) return htmlErr('Verification service not configured', 500);
+    if (!env.SHARED_SECRET) return htmlErr('Verification service not configured', 500);
 
     const parsed = await parseVerifyToken(token, env);
     if (!parsed) return htmlErr('Token is invalid');
@@ -606,18 +636,25 @@ export async function onRequest(context) {
     if (nowSec > parsed.exp) return htmlErr('Token expired, please send a new message in Telegram');
 
     const newExpiry = nowSec + VERIFY_CODE_TTL;
-    try {
-      await env.D1.prepare(
-        'UPDATE user_states SET code_expiry = ? WHERE chat_id = ? AND is_verifying = TRUE'
-      ).bind(newExpiry, parsed.chatId).run();
-    } catch (e) {
-      console.error('update code_expiry failed:', e);
+    if (env.D1) {
+      context.waitUntil((async () => {
+        try {
+          await ensureSchema(env.D1);
+          await env.D1.prepare(
+            'UPDATE user_states SET code_expiry = ? WHERE chat_id = ? AND is_verifying = TRUE'
+          ).bind(newExpiry, parsed.chatId).run();
+        } catch (e) {
+          console.error('update code_expiry failed:', e);
+        }
+      })());
     }
 
     return new Response(renderVerifyPage(token, env), {
       headers: {
         'Content-Type': 'text/html; charset=utf-8',
         'Cache-Control': 'no-store',
+        'Link': '<https://challenges.cloudflare.com>; rel=preconnect, <https://telegram.org>; rel=preconnect',
+        'X-Robots-Tag': 'noindex',
         ...SECURITY_HEADERS,
         'Content-Security-Policy': VERIFY_PAGE_CSP
       }
@@ -635,20 +672,31 @@ export async function onRequest(context) {
     if (!captcha) return jsonErr('Captcha missing');
     if (!SHARED_SECRET) return jsonErr('Verification service not configured');
 
-    const fd = new FormData();
-    fd.append('secret', env.CAPTCHA_SECRET_KEY);
-    fd.append('response', captcha);
-    if (ip) fd.append('remoteip', ip);
-    let res;
+    // Siteverify (network) and token HMAC are independent: run in parallel.
+    const siteverifyPromise = (async () => {
+      const fd = new FormData();
+      fd.append('secret', env.CAPTCHA_SECRET_KEY);
+      fd.append('response', captcha);
+      if (ip) fd.append('remoteip', ip);
+      const ctrl = new AbortController();
+      const to = setTimeout(() => ctrl.abort(), 4000);
+      try {
+        const verifyRes = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
+          body: fd, method: 'POST', signal: ctrl.signal
+        });
+        return await verifyRes.json();
+      } finally {
+        clearTimeout(to);
+      }
+    })();
+    const parsePromise = parseVerifyToken(token, env);
+    let res, parsed;
     try {
-      const verifyRes = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
-        body: fd, method: 'POST'
-      });
-      res = await verifyRes.json();
+      [res, parsed] = await Promise.all([siteverifyPromise, parsePromise]);
     } catch (e) {
       return jsonErr('Captcha verify failed');
     }
-    if (!res.success) return jsonErr('Captcha fail');
+    if (!res || !res.success) return jsonErr('Captcha fail');
 
     if (env.PUBLIC_ORIGIN) {
       try {
@@ -661,8 +709,6 @@ export async function onRequest(context) {
     if (res.action && res.action !== 'verify') {
       return jsonErr('Captcha action mismatch');
     }
-
-    const parsed = await parseVerifyToken(token, env);
     if (!parsed) return jsonErr('Token is invalid');
     const { chatId, exp } = parsed;
 
@@ -716,6 +762,16 @@ export async function onRequest(context) {
   async function runBackgroundInit(req, env) {
     const branch = env.CF_PAGES_BRANCH;
     const isProduction = !branch || branch === 'main' || branch === 'production';
+
+    // Gate across isolates: bot profile/webhook setup only needs to run
+    // occasionally, not on every cold start (was ~9 Telegram calls each time).
+    try {
+      const row = await env.D1.prepare("SELECT value FROM settings WHERE key = ?").bind('last_bg_init').first();
+      const last = row ? parseInt(row.value, 10) : 0;
+      if (Number.isFinite(last) && Date.now() - last < 6 * 60 * 60 * 1000) return;
+      await env.D1.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)")
+        .bind('last_bg_init', String(Date.now())).run();
+    } catch (e) { /* settings unavailable: fall through and run init */ }
 
     const tasks = [
       checkBotPermissions().catch(e => console.error('checkBotPermissions failed:', e)),
@@ -891,6 +947,28 @@ export async function onRequest(context) {
     const v = await d1.prepare('SELECT value FROM settings WHERE key = ?')
       .bind('verification_enabled').first();
     settingsCache.set('verification_enabled', (v && v.value) === 'true');
+    settingsCacheAt.set('verification_enabled', Date.now());
+    await d1.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)')
+      .bind('schema_version', SCHEMA_VERSION).run();
+  }
+
+  // Fast schema check: one D1 batch instead of ~15 sequential repair queries
+  // on every cold isolate. Full repair only when the version marker is absent.
+  async function ensureSchema(d1) {
+    try {
+      const res = await d1.batch([
+        d1.prepare("SELECT value FROM settings WHERE key = ?").bind('schema_version'),
+        d1.prepare("SELECT value FROM settings WHERE key = ?").bind('verification_enabled')
+      ]);
+      const vRow = res && res[0] && res[0].results ? res[0].results[0] : null;
+      const verRow = res && res[1] && res[1].results ? res[1].results[0] : null;
+      if (vRow && vRow.value === SCHEMA_VERSION) {
+        settingsCache.set('verification_enabled', (verRow && verRow.value) === 'true');
+        settingsCacheAt.set('verification_enabled', Date.now());
+        return;
+      }
+    } catch (e) { /* settings table missing etc: fall through to full repair */ }
+    await checkAndRepairTables(d1);
   }
 
   async function cleanExpiredVerificationCodes(d1) {
@@ -961,7 +1039,7 @@ export async function onRequest(context) {
         if (!mapping) return;
 
         if (text) {
-          const ui = await getUserInfo(chatId);
+          const ui = await getUserInfo(chatId, message.from);
           const nickname = ui.nickname || ui.username || `User_${chatId}`;
           const composed = `${nickname}:\n${text}`;
           await editMessage(GROUP_ID, mapping.group_message_id, { text: clampText(composed) });
@@ -1027,14 +1105,17 @@ export async function onRequest(context) {
         'SELECT chat_id, private_message_id FROM message_mappings WHERE group_message_id = ?'
       ).bind(replyTo.message_id).first();
 
-      await tryDeleteMessage(GROUP_ID, replyTo.message_id);
+      const delTasks = [
+        tryDeleteMessage(GROUP_ID, replyTo.message_id),
+        tryDeleteMessage(GROUP_ID, message.message_id)
+      ];
       if (mapping) {
-        await tryDeleteMessage(mapping.chat_id, mapping.private_message_id);
-        await env.D1.prepare(
+        delTasks.push(tryDeleteMessage(mapping.chat_id, mapping.private_message_id));
+        delTasks.push(env.D1.prepare(
           'DELETE FROM message_mappings WHERE chat_id = ? AND private_message_id = ?'
-        ).bind(mapping.chat_id, mapping.private_message_id).run();
+        ).bind(mapping.chat_id, mapping.private_message_id).run());
       }
-      await tryDeleteMessage(GROUP_ID, message.message_id);
+      await Promise.all(delTasks);
     } else {
       const mapping = await env.D1.prepare(
         'SELECT topic_id, group_message_id FROM message_mappings WHERE chat_id = ? AND private_message_id = ?'
@@ -1094,6 +1175,7 @@ export async function onRequest(context) {
       return;
     }
 
+    const topicPrefetch = getExistingTopicId(chatId).catch(() => null);
     let userState = await env.D1.prepare(
       'SELECT is_blocked, is_first_verification, is_verified, verified_expiry, is_verifying FROM user_states WHERE chat_id = ?'
     ).bind(chatId).first();
@@ -1141,17 +1223,18 @@ export async function onRequest(context) {
         return;
       }
       await sendMessageToUser(chatId, '🙃 行吧，发吧。');
-      const ui = await getUserInfo(chatId);
+      const ui = await getUserInfo(chatId, message.from);
       await ensureUserTopic(chatId, ui);
       return;
     }
 
-    const userInfo = await getUserInfo(chatId);
+    const userInfo = await getUserInfo(chatId, message.from);
     if (!userInfo) {
       await sendMessageToUser(chatId, "无法获取用户信息，请稍后再试。");
       return;
     }
 
+    await topicPrefetch;
     let topicId = await ensureUserTopic(chatId, userInfo);
     if (!topicId) {
       await sendMessageToUser(chatId, "无法创建话题，请稍后再试。");
@@ -1188,14 +1271,15 @@ export async function onRequest(context) {
       return;
     }
     try {
-      const token = await createVerifyToken(chatId, env);
-      const origin = getOrigin(request, env);
-      const verifyLink = `${origin}/verify?token=${encodeURIComponent(token)}`;
       const nowSec = Math.floor(Date.now() / 1000);
       const codeExpiry = nowSec + VERIFY_CODE_TTL;
-
-      await env.D1.prepare('UPDATE user_states SET is_verifying=?, code_expiry=? WHERE chat_id=?')
-        .bind(true, codeExpiry, chatId).run();
+      const [token] = await Promise.all([
+        createVerifyToken(chatId, env),
+        env.D1.prepare('UPDATE user_states SET is_verifying=?, code_expiry=? WHERE chat_id=?')
+          .bind(true, codeExpiry, chatId).run()
+      ]);
+      const origin = getOrigin(request, env);
+      const verifyLink = `${origin}/verify?token=${encodeURIComponent(token)}`;
 
       await fetchWithRetry(`https://api.telegram.org/bot${BOT_TOKEN}/sendMessage`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -1220,13 +1304,15 @@ export async function onRequest(context) {
 
   async function sendVerifyLink(chatId, env) {
     if (!SHARED_SECRET) return;
-    const token = await createVerifyToken(chatId, env);
-    const origin = getOrigin(request, env);
-    const verifyLink = `${origin}/verify?token=${encodeURIComponent(token)}`;
     const nowSec = Math.floor(Date.now() / 1000);
     const codeExpiry = nowSec + VERIFY_CODE_TTL;
-    await env.D1.prepare('UPDATE user_states SET is_verifying = TRUE, code_expiry = ? WHERE chat_id = ?')
-      .bind(codeExpiry, chatId).run();
+    const [token] = await Promise.all([
+      createVerifyToken(chatId, env),
+      env.D1.prepare('UPDATE user_states SET is_verifying = TRUE, code_expiry = ? WHERE chat_id = ?')
+        .bind(codeExpiry, chatId).run()
+    ]);
+    const origin = getOrigin(request, env);
+    const verifyLink = `${origin}/verify?token=${encodeURIComponent(token)}`;
 
     await fetchWithRetry(`https://api.telegram.org/bot${BOT_TOKEN}/sendMessage`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -1278,6 +1364,31 @@ export async function onRequest(context) {
       console.error('deleteUserTopic failed:', e);
       return false;
     }
+  }
+
+  async function refreshAdminPanelButtons(chatId, messageId, privateChatId) {
+    const vEnabled = (await getSetting('verification_enabled', env.D1)) === 'true';
+    const buttons = [
+      [
+        { text: '拉黑用户', callback_data: `block_${privateChatId}` },
+        { text: '解除拉黑', callback_data: `unblock_${privateChatId}` }
+      ],
+      [
+        { text: '查询用户信息', callback_data: `user_info_${privateChatId}` },
+        { text: '查询黑名单', callback_data: `check_blocklist_${privateChatId}` }
+      ],
+      [
+        { text: vEnabled ? '关闭验证码' : '开启验证码', callback_data: `toggle_verification_${privateChatId}` },
+        { text: '🗑 删除用户', callback_data: `delete_user_${privateChatId}` }
+      ],
+      [
+        { text: '➡️ 项目地址', url: 'https://github.com/oyz8/Minigram' }
+      ]
+    ];
+    await fetchWithRetry(`https://api.telegram.org/bot${BOT_TOKEN}/editMessageReplyMarkup`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chat_id: chatId, message_id: messageId, reply_markup: { inline_keyboard: buttons } })
+    });
   }
 
   async function sendAdminPanel(chatId, topicId, privateChatId, messageId) {
@@ -1361,57 +1472,66 @@ export async function onRequest(context) {
     await sendMessageToTopic(topicId, lines.join('\n'));
   }
 
+  function rateEntry(chatId) {
+    let e = rateMem.get(chatId);
+    if (!e) {
+      e = { count: 0, windowStart: 0, startCount: 0, startWindowStart: 0 };
+      rateMem.set(chatId, e);
+      if (rateMem.size > 5000) rateMem.clear();
+    }
+    return e;
+  }
+
+  function persistRate(chatId, e) {
+    context.waitUntil(env.D1.prepare(
+      'INSERT INTO message_rates (chat_id, message_count, window_start, start_count, start_window_start) VALUES (?, ?, ?, ?, ?) ' +
+      'ON CONFLICT(chat_id) DO UPDATE SET message_count=excluded.message_count, window_start=excluded.window_start, start_count=excluded.start_count, start_window_start=excluded.start_window_start'
+    ).bind(chatId, e.count, e.windowStart, e.startCount, e.startWindowStart).run().catch(() => {}));
+  }
+
+  // In-memory hot path (was 2 D1 round-trips per message, and the two
+  // counters shared one cache slot with different shapes). D1 is only a
+  // throttled write-behind; the limit is a soft anti-spam guard.
   async function checkStartCommandRate(chatId) {
     const now = Date.now();
-    const windowMs = 5 * 60 * 1000;
-    let data = messageRateCache.get(chatId);
-    if (data === undefined) {
-      data = await env.D1.prepare('SELECT start_count, start_window_start FROM message_rates WHERE chat_id = ?').bind(chatId).first();
-      if (!data) {
-        data = { start_count: 0, start_window_start: now };
-        await env.D1.prepare('INSERT OR IGNORE INTO message_rates (chat_id, start_count, start_window_start) VALUES (?, ?, ?)').bind(chatId, 0, now).run();
-      }
-      messageRateCache.set(chatId, data);
-    }
-    if (now - data.start_window_start > windowMs) {
-      data.start_count = 1; data.start_window_start = now;
-    } else { data.start_count += 1; }
-    await env.D1.prepare('UPDATE message_rates SET start_count=?, start_window_start=? WHERE chat_id=?')
-      .bind(data.start_count, data.start_window_start, chatId).run();
-    messageRateCache.set(chatId, data);
-    return data.start_count > 1;
+    const e = rateEntry(chatId);
+    if (now - e.startWindowStart > 5 * 60 * 1000) { e.startCount = 1; e.startWindowStart = now; }
+    else { e.startCount += 1; }
+    if (e.startCount === 1) persistRate(chatId, e);
+    return e.startCount > 1;
   }
 
   async function checkMessageRate(chatId) {
     const now = Date.now();
-    const windowMs = 60 * 1000;
-    let data = messageRateCache.get(chatId);
-    if (data === undefined) {
-      data = await env.D1.prepare('SELECT message_count, window_start FROM message_rates WHERE chat_id = ?').bind(chatId).first();
-      if (!data) {
-        data = { message_count: 0, window_start: now };
-        await env.D1.prepare('INSERT OR IGNORE INTO message_rates (chat_id, message_count, window_start) VALUES (?, ?, ?)').bind(chatId, 0, now).run();
-      }
-      messageRateCache.set(chatId, data);
-    }
-    if (now - data.window_start > windowMs) {
-      data.message_count = 1; data.window_start = now;
-    } else { data.message_count += 1; }
-    await env.D1.prepare('UPDATE message_rates SET message_count=?, window_start=? WHERE chat_id=?')
-      .bind(data.message_count, data.window_start, chatId).run();
-    messageRateCache.set(chatId, data);
-    return data.message_count > MAX_MESSAGES_PER_MINUTE;
+    const e = rateEntry(chatId);
+    if (now - e.windowStart > 60 * 1000) { e.count = 1; e.windowStart = now; }
+    else { e.count += 1; }
+    if (e.count === 1 || e.count % 10 === 0) persistRate(chatId, e);
+    return e.count > MAX_MESSAGES_PER_MINUTE;
   }
 
   async function getSetting(key, d1) {
+    if (key === 'verification_enabled') {
+      const cached = settingsCache.get(key);
+      const at = settingsCacheAt.get(key) || 0;
+      if (cached !== null && cached !== undefined && Date.now() - at < SETTINGS_TTL_MS) {
+        return cached ? 'true' : 'false';
+      }
+    }
     const r = await d1.prepare('SELECT value FROM settings WHERE key = ?').bind(key).first();
-    return r ? r.value : null;
+    const val = r ? r.value : null;
+    if (key === 'verification_enabled') {
+      settingsCache.set(key, val === 'true');
+      settingsCacheAt.set(key, Date.now());
+    }
+    return val;
   }
 
   async function setSetting(key, value) {
     await env.D1.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)').bind(key, value).run();
     if (key === 'verification_enabled') {
       settingsCache.set('verification_enabled', value === 'true');
+      settingsCacheAt.set('verification_enabled', Date.now());
       if (value === 'false') {
         const nowSec = Math.floor(Date.now() / 1000);
         const expiry = nowSec + 3600 * 24 * 7;
@@ -1443,6 +1563,11 @@ export async function onRequest(context) {
     } else { action = data; privateChatId = ''; }
 
     const senderId = cb.from.id.toString();
+    // Answer immediately so the client spinner stops; work continues after.
+    context.waitUntil(fetchWithRetry(`https://api.telegram.org/bot${BOT_TOKEN}/answerCallbackQuery`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ callback_query_id: cb.id })
+    }).catch(e => console.error('answerCallbackQuery failed:', e)));
     const isAdmin = await checkIfAdmin(senderId);
     if (!isAdmin) {
       await sendMessageToTopic(topicId, '只有管理员可以使用此功能。');
@@ -1494,6 +1619,7 @@ export async function onRequest(context) {
           env.D1.prepare('DELETE FROM message_mappings WHERE chat_id = ?').bind(privateChatId)
         ]);
         topicIdCache.delete(privateChatId);
+        if (userTopic && userTopic.topic_id) topicToChatCache.delete(String(userTopic.topic_id));
         userInfoCache.delete(privateChatId);
 
         if (!isCurrentTopic) {
@@ -1505,17 +1631,14 @@ export async function onRequest(context) {
       console.error('onCallbackQuery action error:', e);
     }
 
-    await fetchWithRetry(`https://api.telegram.org/bot${BOT_TOKEN}/answerCallbackQuery`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ callback_query_id: cb.id })
-    }).catch(e => console.error('answerCallbackQuery failed:', e));
-
     if (action === 'user_info' || skipPanelRefresh) return;
-
+    // Only the verification toggle changes the panel buttons. Refresh in
+    // place with one editMessageReplyMarkup instead of send+delete.
+    if (action !== 'toggle_verification') return;
     try {
-      await sendAdminPanel(chatId, topicId, privateChatId, messageId);
+      await refreshAdminPanelButtons(chatId, messageId, privateChatId);
     } catch (e) {
-      console.error('sendAdminPanel refresh failed:', e);
+      console.error('refreshAdminPanelButtons failed:', e);
     }
   }
 
@@ -1534,9 +1657,19 @@ export async function onRequest(context) {
     return isAdmin;
   }
 
-  async function getUserInfo(chatId) {
+  async function getUserInfo(chatId, fromUser) {
     let info = userInfoCache.get(chatId);
     if (info !== undefined) return info;
+    // Telegram already sends the sender profile in message.from: use it and
+    // skip a getChat API round-trip on the hot path.
+    if (fromUser && fromUser.id) {
+      const nickname = fromUser.first_name
+        ? `${fromUser.first_name}${fromUser.last_name ? ` ${fromUser.last_name}` : ''}`.trim()
+        : (fromUser.username || `User_${chatId}`);
+      info = { id: fromUser.id, username: fromUser.username || `User_${chatId}`, nickname };
+      userInfoCache.set(chatId, info);
+      return info;
+    }
     const r = await fetchWithRetry(`https://api.telegram.org/bot${BOT_TOKEN}/getChat`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ chat_id: chatId })
@@ -1560,7 +1693,7 @@ export async function onRequest(context) {
     if (tid !== undefined) return tid;
     const r = await env.D1.prepare('SELECT topic_id FROM chat_topic_mappings WHERE chat_id = ?').bind(chatId).first();
     const value = (r && r.topic_id) ? String(r.topic_id) : null;
-    if (value) topicIdCache.set(chatId, value);
+    if (value) { topicIdCache.set(chatId, value); topicToChatCache.set(value, chatId); }
     return value;
   }
 
@@ -1599,14 +1732,14 @@ export async function onRequest(context) {
     await env.D1.prepare('INSERT OR REPLACE INTO chat_topic_mappings (chat_id, topic_id) VALUES (?, ?)')
       .bind(chatId, String(topicId)).run();
     topicIdCache.set(chatId, String(topicId));
+    topicToChatCache.set(String(topicId), chatId);
   }
 
   async function getPrivateChatId(topicId) {
     const tidStr = String(topicId);
 
-    for (const [cid, tid] of topicIdCache.cache) {
-      if (String(tid) === tidStr) return cid;
-    }
+    const hit = topicToChatCache.get(tidStr);
+    if (hit) return hit;
 
     const r = await env.D1.prepare(
       'SELECT chat_id FROM chat_topic_mappings WHERE topic_id = ?'
@@ -1614,6 +1747,7 @@ export async function onRequest(context) {
 
     if (r && r.chat_id) {
       topicIdCache.set(r.chat_id, tidStr);
+      topicToChatCache.set(tidStr, r.chat_id);
       return r.chat_id;
     }
     return null;
@@ -1629,7 +1763,7 @@ export async function onRequest(context) {
     const d = await r.json();
     if (!d.ok) throw new Error(`Failed to send to topic: ${d.description}`);
     if (recordChatId && recordPrivateMsgId && d.result && d.result.message_id) {
-      await saveMessageMapping(recordChatId, recordPrivateMsgId, topicId, d.result.message_id);
+      context.waitUntil(saveMessageMapping(recordChatId, recordPrivateMsgId, topicId, d.result.message_id));
     }
     return d;
   }
@@ -1648,7 +1782,7 @@ export async function onRequest(context) {
     const d = await r.json();
     if (!d.ok) throw new Error(`Failed to copy: ${d.description}`);
     if (chatId && d.result && d.result.message_id) {
-      await saveMessageMapping(chatId, message.message_id, topicId, d.result.message_id);
+      context.waitUntil(saveMessageMapping(chatId, message.message_id, topicId, d.result.message_id));
     }
   }
 
@@ -1674,7 +1808,7 @@ export async function onRequest(context) {
     const d = await r.json();
     if (!d.ok) throw new Error(`Failed to forward: ${d.description}`);
     if (d.result && d.result.message_id && message.message_thread_id) {
-      await saveMessageMapping(privateChatId, d.result.message_id, message.message_thread_id, message.message_id);
+      context.waitUntil(saveMessageMapping(privateChatId, d.result.message_id, message.message_thread_id, message.message_id));
     }
   }
 
@@ -1697,31 +1831,42 @@ export async function onRequest(context) {
     if (!d.ok) throw new Error(`Failed to send to user: ${d.description}`);
   }
 
-  async function fetchWithRetry(url, options, retries = 2, backoff = 800) {
+  // Retry only transient failures (network, 429, 5xx). 4xx responses are
+  // returned to the caller so it can read Telegram's {ok:false,description}
+  // instead of paying an 800ms backoff + duplicate request for a permanent error.
+  async function fetchWithRetry(url, options, retries = 2, backoff = 300) {
+    let lastErr = null;
     for (let i = 0; i < retries; i++) {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 4000);
       try {
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 4000);
         const response = await fetch(url, { ...options, signal: controller.signal });
         clearTimeout(timeoutId);
-        if (response.status === 429) {
-          const ra = response.headers.get('Retry-After') || 3;
-          await new Promise(r => setTimeout(r, Math.min(parseInt(ra) * 1000, 5000)));
+        if (response.status === 429 && i < retries - 1) {
+          let waitSec = parseInt(response.headers.get('Retry-After') || '', 10);
+          if (!Number.isFinite(waitSec)) {
+            try {
+              const j = await response.clone().json();
+              waitSec = j && j.parameters && j.parameters.retry_after ? j.parameters.retry_after : 3;
+            } catch (_) { waitSec = 3; }
+          }
+          await new Promise(r => setTimeout(r, Math.min(waitSec * 1000, 5000)));
           continue;
         }
-        if (response.ok) return response;
-        let detail = '';
-        try {
-          const clone = response.clone();
-          detail = (await clone.text()).slice(0, 500);
-        } catch (_) { /* ignore */ }
-        throw new Error(`HTTP ${response.status}${detail ? ': ' + detail : ''}`);
+        if (response.status >= 500 && i < retries - 1) {
+          await new Promise(r => setTimeout(r, backoff * Math.pow(2, i) + Math.random() * 100));
+          continue;
+        }
+        return response;
       } catch (e) {
-        if (i === retries - 1) throw e;
-        await new Promise(r => setTimeout(r, backoff * Math.pow(2, i)));
+        clearTimeout(timeoutId);
+        lastErr = e;
+        if (i < retries - 1) {
+          await new Promise(r => setTimeout(r, backoff * Math.pow(2, i) + Math.random() * 100));
+        }
       }
     }
-    throw new Error(`Failed to fetch after ${retries} retries`);
+    throw lastErr || new Error(`Failed to fetch after ${retries} retries`);
   }
 
   async function registerWebhook(req, env) {

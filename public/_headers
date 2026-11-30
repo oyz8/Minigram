@@ -13,8 +13,13 @@
 # 首页说明页：完全自包含，无外部字体/脚本/图片，用最严格策略
 /
   Content-Security-Policy: default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'
+  Cache-Control: public, max-age=3600
 
 # 验证页头像：长缓存
 /robot.gif
+  Cache-Control: public, max-age=2592000, immutable
+  X-Content-Type-Options: nosniff
+
+/robot.png
   Cache-Control: public, max-age=2592000, immutable
   X-Content-Type-Options: nosniff
